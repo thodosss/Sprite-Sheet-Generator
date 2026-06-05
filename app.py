@@ -1,20 +1,24 @@
 """
-Sprite Sheet Generator — Gradio UI
+app.py — Gradio web UI for the Sprite Sheet Generator.
 Run with: python app.py
 Opens at http://localhost:7860
 """
 
 from __future__ import annotations
 
-import os
-import tempfile
 import time
 from pathlib import Path
 
 import gradio as gr
 
 from assembler import build_sprite_sheet, build_preview_with_checkerboard
-from generator import ANIMATION_POSES, generate_frames, unload_pipeline
+from generator import (
+    ANIMATION_POSES,
+    DEFAULT_MODEL,
+    MODEL_REGISTRY,
+    generate_frames,
+    unload_pipeline,
+)
 from remover import remove_background_batch
 
 OUTPUT_DIR = Path("outputs")
@@ -26,6 +30,7 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 # ---------------------------------------------------------------------------
 
 def run_pipeline(
+    model_key: str,
     prompt: str,
     negative_prompt: str,
     animation_type: str,
@@ -43,25 +48,22 @@ def run_pipeline(
     if not prompt.strip():
         raise gr.Error("Please enter a character description.")
 
-    # Parse custom poses
+    # Parse custom poses when animation type is 'custom'
     custom_poses: list[str] | None = None
     if animation_type == "custom":
-        lines = [l.strip() for l in custom_poses_text.splitlines() if l.strip()]
+        lines = [ln.strip() for ln in custom_poses_text.splitlines() if ln.strip()]
         if not lines:
             raise gr.Error("Enter at least one custom pose (one per line).")
         custom_poses = lines
         num_frames = len(lines)
 
     resolved_seed = seed if seed_enabled else None
+    config = MODEL_REGISTRY[model_key]
 
     # ---- Stage 1: Generation ----
-    progress(0, desc="Generating frames with Stable Diffusion 1.5…")
-
-    generated_count = 0
+    progress(0, desc=f"Loading {model_key.split('—')[0].strip()}…")
 
     def gen_progress(done, total):
-        nonlocal generated_count
-        generated_count = done
         progress(done / (total * 3), desc=f"Generating frame {done}/{total}…")
 
     frames_rgb = generate_frames(
@@ -71,8 +73,8 @@ def run_pipeline(
         num_frames=num_frames,
         custom_poses=custom_poses,
         frame_size=frame_size,
-        num_inference_steps=30,
         seed=resolved_seed,
+        model_key=model_key,
         progress_callback=gen_progress,
     )
 
@@ -94,12 +96,11 @@ def run_pipeline(
     # ---- Stage 3: Assembly ----
     progress(2 / 3, desc="Assembling sprite sheet…")
 
-    rows = None  # auto-computed from cols
     sheet = build_sprite_sheet(
         frames=frames_rgba,
         frame_size=frame_size,
         cols=cols if cols > 0 else None,
-        rows=rows,
+        rows=None,
         padding=padding,
     )
 
@@ -108,18 +109,18 @@ def run_pipeline(
     out_path = OUTPUT_DIR / f"sprite_sheet_{timestamp}.png"
     sheet.save(str(out_path), format="PNG")
 
-    # Build a checkerboard preview for the UI (display only)
+    # Build checkerboard preview for the UI (display only — not the download file)
     preview = build_preview_with_checkerboard(sheet)
 
     progress(1.0, desc="Done!")
 
+    model_short = model_key.split("—")[0].strip()
     return (
-        preview,          # shown in gallery
-        str(out_path),    # download file
-        f"Sprite sheet saved to `{out_path}`\n"
-        f"Size: {sheet.width}×{sheet.height}px  |  "
-        f"Frames: {len(frames_rgba)}  |  "
-        f"Mode: RGBA (real transparency)",
+        preview,
+        str(out_path),
+        f"✓ {model_short}  |  {sheet.width}×{sheet.height}px  |  "
+        f"{len(frames_rgba)} frames  |  RGBA transparent PNG\n"
+        f"Saved → {out_path}",
     )
 
 
@@ -128,41 +129,68 @@ def run_pipeline(
 # ---------------------------------------------------------------------------
 
 CSS = """
-#title { text-align: center; }
+#title  { text-align: center; }
 #subtitle { text-align: center; color: #888; margin-top: -8px; }
-.frame-size-note { font-size: 0.85em; color: #888; }
 """
 
 ANIMATION_CHOICES = list(ANIMATION_POSES.keys())
 FRAME_SIZE_CHOICES = [128, 256, 512]
+MODEL_CHOICES = list(MODEL_REGISTRY.keys())
 
 with gr.Blocks(title="Sprite Sheet Generator") as demo:
 
     gr.Markdown("# Sprite Sheet Generator", elem_id="title")
     gr.Markdown(
-        "Generate game sprites with **real transparency** using Stable Diffusion 1.5 + rembg. "
-        "Runs 100% locally on your Mac.",
+        "Generate game sprites with **real alpha-channel transparency** "
+        "using local AI models + rembg. Runs 100% on your Mac.",
         elem_id="subtitle",
     )
 
     with gr.Row():
         # ---- Left column: inputs ----
         with gr.Column(scale=2):
+
+            # Model selection
+            gr.Markdown("### Model")
+            model_selector = gr.Dropdown(
+                choices=MODEL_CHOICES,
+                value=DEFAULT_MODEL,
+                label="Generation model",
+                info="Switch models to change style. First use downloads weights (~4–7 GB).",
+            )
+            model_description = gr.Textbox(
+                value=MODEL_REGISTRY[DEFAULT_MODEL]["description"],
+                label="About this model",
+                interactive=False,
+                lines=2,
+            )
+
+            def update_model_description(key: str) -> str:
+                return MODEL_REGISTRY[key]["description"]
+
+            model_selector.change(
+                update_model_description,
+                inputs=model_selector,
+                outputs=model_description,
+            )
+
+            # Character prompt
             gr.Markdown("### Character")
             prompt = gr.Textbox(
                 label="Character description",
                 placeholder=(
-                    "e.g. a red-armored medieval knight with a sword, "
-                    "pixel art style, top-down view"
+                    "e.g. a blue-armored medieval knight with a sword, "
+                    "fantasy RPG style, full body"
                 ),
                 lines=3,
             )
             negative_prompt = gr.Textbox(
                 label="Negative prompt (optional)",
-                placeholder="e.g. blurry, extra limbs, text, watermark",
+                placeholder="e.g. blurry, extra limbs, text, watermark, multiple characters",
                 lines=2,
             )
 
+            # Animation settings
             gr.Markdown("### Animation")
             with gr.Row():
                 animation_type = gr.Dropdown(
@@ -179,7 +207,7 @@ with gr.Blocks(title="Sprite Sheet Generator") as demo:
                 )
 
             custom_poses_text = gr.Textbox(
-                label="Custom poses (one per line) — only used when animation type is 'custom'",
+                label="Custom poses — one per line (only used when animation type is 'custom')",
                 placeholder=(
                     "standing, arms at sides\n"
                     "crouching, hands on knees\n"
@@ -198,6 +226,7 @@ with gr.Blocks(title="Sprite Sheet Generator") as demo:
                 outputs=custom_poses_text,
             )
 
+            # Output settings
             gr.Markdown("### Output")
             with gr.Row():
                 frame_size = gr.Radio(
@@ -220,6 +249,7 @@ with gr.Blocks(title="Sprite Sheet Generator") as demo:
                     label="Padding between frames (px)",
                 )
 
+            # Options
             gr.Markdown("### Options")
             with gr.Row():
                 alpha_matting = gr.Checkbox(
@@ -230,7 +260,6 @@ with gr.Blocks(title="Sprite Sheet Generator") as demo:
                     value=True,
                     label="Free VRAM after generation",
                 )
-
             with gr.Row():
                 seed_enabled = gr.Checkbox(value=False, label="Fix random seed")
                 seed = gr.Number(value=42, label="Seed", precision=0)
@@ -258,6 +287,7 @@ with gr.Blocks(title="Sprite Sheet Generator") as demo:
     generate_btn.click(
         fn=run_pipeline,
         inputs=[
+            model_selector,
             prompt,
             negative_prompt,
             animation_type,
@@ -276,9 +306,9 @@ with gr.Blocks(title="Sprite Sheet Generator") as demo:
 
     gr.Markdown(
         "**How it works:** "
-        "1. Stable Diffusion 1.5 generates each frame on white background (MPS-accelerated). "
-        "2. rembg cuts out the character → real RGBA alpha channel. "
-        "3. Frames are assembled into a grid PNG. "
+        "1. Selected model generates each frame on a white background (MPS-accelerated on Apple Silicon). "
+        "2. rembg + BiRefNet removes the background → real RGBA alpha channel. "
+        "3. Frames are assembled into a transparent grid PNG. "
         "The downloaded file opens correctly in Unity, Godot, Aseprite, etc."
     )
 
